@@ -605,12 +605,38 @@ def validate_layer(
     return errors
 
 
+def validate_monotonic(snapshot: dict[str, Any], previous: Any) -> list[str]:
+    """Reject a snapshot whose cumulative totals fall below the last published one.
+
+    Cumulative counters can only grow while every retained Cowrie log is read. A
+    drop means evidence went missing (a rotated log was not read, was deleted,
+    or was replaced), so publication stops rather than silently regressing.
+    """
+    if not isinstance(previous, dict) or not isinstance(previous.get("summary"), dict):
+        return ["previous snapshot has no summary object"]
+    errors: list[str] = []
+    current_summary = snapshot.get("summary") if isinstance(snapshot.get("summary"), dict) else {}
+    for key in sorted(REQUIRED_SUMMARY):
+        old, new = previous["summary"].get(key), current_summary.get(key)
+        if not isinstance(old, int) or isinstance(old, bool):
+            errors.append(f"previous summary.{key} is invalid")
+        elif not isinstance(new, int) or isinstance(new, bool):
+            continue  # validate() already reports the malformed current value.
+        elif new < old:
+            errors.append(f"summary.{key} decreased from {old} to {new}; cumulative totals must not regress")
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("--layer", type=Path)
     parser.add_argument("--deny-ip", action="append", default=[])
     parser.add_argument("--max-age-hours", type=float)
+    parser.add_argument(
+        "--previous", type=Path,
+        help="last published metrics.json; fail if any cumulative summary total decreased",
+    )
     args = parser.parse_args()
     for label, path in (("snapshot", args.snapshot), ("Navigator layer", args.layer)):
         if path is None:
@@ -648,6 +674,13 @@ def main() -> int:
             errors.append("Navigator layer root must be an object")
         else:
             errors.extend(validate_layer(layer, snapshot, denied))
+    if args.previous is not None:
+        try:
+            previous = json.loads(args.previous.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            print(f"ERROR: previous snapshot: {error}", file=sys.stderr)
+            return 1
+        errors.extend(validate_monotonic(snapshot, previous))
     if args.max_age_hours is not None:
         generated_at = parse_timestamp(snapshot.get("generated_at"))
         if generated_at is None:

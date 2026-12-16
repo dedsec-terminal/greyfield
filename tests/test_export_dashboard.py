@@ -1,3 +1,4 @@
+import gzip
 import importlib.util
 import io
 import json
@@ -295,6 +296,163 @@ class DashboardExportTests(unittest.TestCase):
             path.write_text('{"schema_version":"2.0"}', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "schema 4.0 or 5.0"):
                 export_dashboard.load_baseline(path)
+
+
+def cowrie_event(event_id, timestamp, address, session, **extra):
+    return json.dumps({
+        "eventid": event_id, "timestamp": timestamp, "protocol": "ssh",
+        "src_ip": address, "session": session, **extra,
+    }) + "\n"
+
+
+def session_lines(day, hour, address, session, close=True):
+    stamp = f"2026-12-{day:02d}T{hour:02d}:00"
+    lines = [
+        cowrie_event("cowrie.session.connect", f"{stamp}:00Z", address, session),
+        cowrie_event("cowrie.login.failed", f"{stamp}:05Z", address, session, username="root", password="123456"),
+        cowrie_event("cowrie.login.failed", f"{stamp}:06Z", address, session, username="root", password="admin"),
+        cowrie_event("cowrie.command.input", f"{stamp}:10Z", address, session, input="uname -a"),
+    ]
+    if close:
+        lines.append(cowrie_event("cowrie.session.closed", f"{stamp}:20Z", address, session))
+    return lines
+
+
+class LogRotationTests(unittest.TestCase):
+    """Cumulative totals must survive Cowrie's daily rotation of cowrie.json."""
+
+    def write_rotated_logs(self, directory):
+        log_dir = Path(directory)
+        # Oldest rotation, gzip-compressed, logrotate-style numeric name.
+        with gzip.open(log_dir / "cowrie.json.2.gz", "wt", encoding="utf-8") as handle:
+            handle.writelines(session_lines(13, 10, "8.8.8.8", "day13-a"))
+            handle.writelines(session_lines(13, 11, "1.1.1.1", "day13-b"))
+        # Cowrie DailyLogFile name (unpadded, underscores) for the previous day.
+        rotated = session_lines(14, 9, "8.8.8.8", "day14-a") + session_lines(14, 23, "4.4.4.4", "straddle", close=False)
+        (log_dir / "cowrie.json.2026_12_14").write_text("".join(rotated) + "not-json\n", encoding="utf-8")
+        # The same rotation also kept as .gz must not be read twice.
+        with gzip.open(log_dir / "cowrie.json.2026_12_14.gz", "wt", encoding="utf-8") as handle:
+            handle.writelines(rotated)
+        # A replayed copy of an already counted session in another file.
+        (log_dir / "cowrie.json.1").write_text("".join(session_lines(14, 9, "8.8.8.8", "day14-a")), encoding="utf-8")
+        # Live file: the straddling session ends here, plus one new session.
+        current = [
+            cowrie_event("cowrie.login.failed", "2026-12-15T00:00:05Z", "4.4.4.4", "straddle",
+                         username="admin", password="admin"),
+            cowrie_event("cowrie.session.closed", "2026-12-15T00:00:09Z", "4.4.4.4", "straddle"),
+            *session_lines(15, 1, "9.9.9.9", "operator"),
+            *session_lines(15, 2, "2.2.2.2", "day15-a"),
+        ]
+        (log_dir / "cowrie.json").write_text("".join(current), encoding="utf-8")
+        # Unrelated files that must be ignored.
+        (log_dir / "cowrie.json.lock").write_text("x", encoding="utf-8")
+        (log_dir / "cowrie.log.2026_12_14").write_text("text log", encoding="utf-8")
+        return log_dir / "cowrie.json"
+
+    def snapshot_for(self, paths):
+        stream = export_dashboard.LogStream(paths)
+        snapshot = export_dashboard.build_snapshot(
+            stream, 0, {"9.9.9.9"}, "greyfield-test", "test-region-1", "operational", None, 0,
+        )
+        snapshot["data_quality"]["invalid_lines"] = stream.invalid
+        return snapshot
+
+    def test_rotated_logs_are_discovered_oldest_first_without_duplicates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            live = self.write_rotated_logs(directory)
+            names = [path.name for path in export_dashboard.discover_log_paths(live)]
+            self.assertEqual(names, ["cowrie.json.2.gz", "cowrie.json.1", "cowrie.json.2026_12_14", "cowrie.json"])
+            self.assertEqual(export_dashboard.discover_log_paths(live, include_rotated=False), [live])
+
+    def test_totals_survive_rotation_without_double_counting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            live = self.write_rotated_logs(directory)
+            snapshot = self.snapshot_for(export_dashboard.discover_log_paths(live))
+            current_only = self.snapshot_for([live])
+
+        summary = snapshot["summary"]
+        # day13-a, day13-b, day14-a, straddle, day15-a; replayed and operator sessions excluded.
+        self.assertEqual(summary["sessions"], 5)
+        self.assertEqual(summary["unique_sources"], 4)
+        # 2 per session, plus the straddling session's attempt logged after rotation.
+        self.assertEqual(summary["auth_attempts"], 11)
+        self.assertEqual(summary["commands"], 5)
+        self.assertEqual(snapshot["data_quality"]["invalid_lines"], 1)
+        self.assertEqual(snapshot["data_quality"]["operator_events_excluded"], 5)
+        self.assertEqual(snapshot["window"]["start"], "2026-12-13T10:00:00Z")
+        self.assertEqual(sum(row["sessions"] for row in snapshot["hourly"]), 5)
+        straddle = next(row for row in snapshot["sources"] if row["ip"] == "4.4.4.4")
+        self.assertEqual((straddle["sessions"], straddle["auth_attempts"]), (1, 3))
+        brute_force = next(row for row in snapshot["mitre"] if row["id"] == "T1110.001")
+        self.assertEqual(brute_force["count"], 11)
+        self.assertNotIn("9.9.9.9", json.dumps(snapshot))
+        self.assertNotIn("_log_index", json.dumps(snapshot))
+        # Reading only the live file is the pre-fix behaviour that lost history.
+        self.assertEqual(current_only["summary"]["sessions"], 1)
+        self.assertGreater(summary["sessions"], current_only["summary"]["sessions"])
+
+    def test_totals_are_monotonic_across_a_rotation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_dir = Path(directory)
+            live = log_dir / "cowrie.json"
+            live.write_text("".join(session_lines(14, 9, "8.8.8.8", "a") + session_lines(14, 10, "1.1.1.1", "b")),
+                            encoding="utf-8")
+            before = self.snapshot_for(export_dashboard.discover_log_paths(live))["summary"]
+            # Cowrie rotates: the day's file is renamed and a fresh live file begins.
+            live.rename(log_dir / "cowrie.json.2026_12_14")
+            live.write_text("".join(session_lines(15, 1, "2.2.2.2", "c")), encoding="utf-8")
+            after = self.snapshot_for(export_dashboard.discover_log_paths(live))["summary"]
+        self.assertEqual((before["sessions"], after["sessions"]), (2, 3))
+        for key, value in before.items():
+            self.assertGreaterEqual(after[key], value, key)
+
+    def test_cli_reads_rotated_logs_by_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            live = self.write_rotated_logs(directory)
+            output = Path(directory) / "out" / "metrics.json"
+            argv = ["export-dashboard.py", "--log", str(live), "--output", str(output), "--exclude-ip", "9.9.9.9"]
+            with mock.patch("sys.argv", argv), mock.patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(export_dashboard.main(), 0)
+            rotated_total = json.loads(output.read_text(encoding="utf-8"))["summary"]["sessions"]
+            with mock.patch("sys.argv", [*argv, "--current-log-only"]), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(export_dashboard.main(), 0)
+            current_total = json.loads(output.read_text(encoding="utf-8"))["summary"]["sessions"]
+        self.assertEqual((rotated_total, current_total), (5, 1))
+
+
+    def test_copy_starting_mid_session_is_not_counted_twice(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_dir = Path(directory)
+            original = session_lines(14, 9, "8.8.8.8", "a") + [
+                cowrie_event("cowrie.session.connect", "2026-12-14T09:30:00Z", "9.9.9.9", "op"),
+            ]
+            (log_dir / "cowrie.json.2026_12_14").write_text("".join(original), encoding="utf-8")
+            # An overlapping copy that begins after session "a" connected.
+            (log_dir / "cowrie.json.1").write_text("".join(original[1:]), encoding="utf-8")
+            live = log_dir / "cowrie.json"
+            live.write_text("".join(session_lines(15, 1, "2.2.2.2", "b")), encoding="utf-8")
+            snapshot = self.snapshot_for(export_dashboard.discover_log_paths(live))
+        summary = snapshot["summary"]
+        self.assertEqual((summary["sessions"], summary["auth_attempts"], summary["commands"]), (2, 4, 2))
+        brute_force = next(row for row in snapshot["mitre"] if row["id"] == "T1110.001")
+        self.assertEqual(brute_force["count"], 4)
+        # The copied operator event is not counted as a second exclusion.
+        self.assertEqual(snapshot["data_quality"]["operator_events_excluded"], 1)
+
+    def test_corrupt_rotated_log_fails_closed_with_named_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_dir = Path(directory)
+            payload = gzip.compress("".join(session_lines(13, 10, "8.8.8.8", "a") * 50).encode("utf-8"))
+            (log_dir / "cowrie.json.2.gz").write_bytes(payload[:-30])
+            live = log_dir / "cowrie.json"
+            live.write_text("".join(session_lines(15, 1, "2.2.2.2", "b")), encoding="utf-8")
+            output = log_dir / "metrics.json"
+            argv = ["export-dashboard.py", "--log", str(live), "--output", str(output)]
+            with mock.patch("sys.argv", argv), mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                self.assertEqual(export_dashboard.main(), 1)
+            self.assertIn("cowrie.json.2.gz", stderr.getvalue())
+            self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":

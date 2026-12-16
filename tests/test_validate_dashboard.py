@@ -1,3 +1,4 @@
+import copy
 import importlib.util
 import json
 import subprocess
@@ -205,6 +206,38 @@ class DashboardValidationTests(unittest.TestCase):
         layer["techniques"].pop()
         errors = validate_dashboard.validate_layer(layer, snapshot)
         self.assertTrue(any("technique set does not match" in error for error in errors))
+
+
+    def test_cumulative_totals_must_not_decrease(self):
+        previous = self.load()
+        current = copy.deepcopy(previous)
+        self.assertEqual(validate_dashboard.validate_monotonic(current, previous), [])
+        current["summary"]["sessions"] += 10
+        self.assertEqual(validate_dashboard.validate_monotonic(current, previous), [])
+        current["summary"]["sessions"] = previous["summary"]["sessions"] - 1
+        current["summary"]["unique_sources"] = 0
+        errors = validate_dashboard.validate_monotonic(current, previous)
+        self.assertTrue(any("summary.sessions decreased" in error for error in errors))
+        self.assertTrue(any("summary.unique_sources decreased" in error for error in errors))
+        self.assertTrue(validate_dashboard.validate_monotonic(current, {"summary": "bad"}))
+
+    def test_cli_previous_snapshot_blocks_regression(self):
+        snapshot, layer = self.load_pair()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "metrics.json").write_text(json.dumps(snapshot), encoding="utf-8")
+            (root / "attack-layer.json").write_text(json.dumps(layer), encoding="utf-8")
+            larger = copy.deepcopy(snapshot)
+            larger["summary"]["sessions"] += 1
+            (root / "previous.json").write_text(json.dumps(larger), encoding="utf-8")
+            command = [sys.executable, str(SCRIPT), str(root / "metrics.json"),
+                       "--layer", str(root / "attack-layer.json"), "--previous", str(root / "previous.json")]
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("summary.sessions decreased", result.stderr)
+            (root / "previous.json").write_text(json.dumps(snapshot), encoding="utf-8")
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

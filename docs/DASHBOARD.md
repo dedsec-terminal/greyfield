@@ -119,6 +119,8 @@ VIRUSTOTAL_API_KEY_FILE=/etc/greyfield-dashboard/virustotal-api-key
 PROVIDER_LIMIT=3
 # Optional: path to a previously published sanitized metrics.json for sensor continuity
 BASELINE_SNAPSHOT=/etc/greyfield-dashboard/baseline.json
+# Optional: set to 1 for one reviewed run that intentionally lowers totals
+# ALLOW_TOTALS_DECREASE=0
 ```
 
 `BASELINE_SNAPSHOT` is optional. It points to a previously published, sanitized
@@ -127,6 +129,31 @@ configured, historical counters, sources, credentials, commands, artifacts,
 and ATT&CK techniques carry forward without fabricating sub-hour timestamps:
 the 288 five-minute buckets remain strictly drawn from current-sensor events.
 Raw logs remain private on the VM.
+
+### Cumulative totals and log rotation
+
+Cowrie rotates `cowrie.json` daily. The exporter reads the live file and every
+rotated sibling in the same directory (`cowrie.json.2026_12_14`,
+`cowrie.json.2026-12-14`, `cowrie.json.1`, and gzip-compressed copies), oldest
+first, streaming events rather than loading them all into memory. An event
+already read from one file (same session, event type and timestamp) is not
+counted again when an overlapping copy appears in another file, and a rotation
+present both plain and gzip-compressed is read once. All files are opened
+before reading so a rotation during the export cannot drop a day, and an
+unreadable or truncated rotated file stops the export instead of undercounting. `--current-log-only` restores the old behaviour, where totals reset at
+each rotation; do not use it for publication.
+
+Keep every rotated `cowrie.json*` file on the VM. Deleting or moving one
+lowers the cumulative totals. The publisher passes the last published
+`metrics.json` to the validator with `--previous`. If any summary total falls
+below that snapshot, publication fails closed and the dashboard keeps showing
+the last good snapshot. After a deliberate reduction, such as adding a newly
+found operator IP to `EXCLUDE_IPS`, set `ALLOW_TOTALS_DECREASE=1` in the config
+for one reviewed run, then remove it.
+
+Because older rotated logs are now aggregated, `EXCLUDE_IPS` must list every
+operator or test address used since the sensor was deployed, not only the
+current one.
 
 The exporter removes matching events before calculating any counter, source
 table, timeline, credential list, command list, or ATT&CK technique. The

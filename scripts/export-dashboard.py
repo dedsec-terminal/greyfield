@@ -10,6 +10,7 @@ redaction. The browser renders these values as text, never as HTML.
 from __future__ import annotations
 
 import argparse
+import gzip
 import ipaddress
 import json
 import os
@@ -19,7 +20,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import Counter, defaultdict
+import zlib
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -27,6 +29,12 @@ from typing import Any, Iterable
 
 SCHEMA_VERSION = "5.0"
 DEFAULT_LOG = Path("/home/cowrie/honeypot/var/log/cowrie/cowrie.json")
+# Cowrie rotates cowrie.json daily (cowrie.json.2026_12_5, cowrie.json.2026-12-05) and
+# logrotate-style setups use numeric suffixes (cowrie.json.1, cowrie.json.2.gz).
+ROTATED_SUFFIX = re.compile(r"^\.\d[\d_.-]*?(?:\.gz)?$")
+# An event (same session, event type and timestamp) that reappears in another log
+# file within this window is a copy from an overlapping rotation, not new activity.
+EVENT_DEDUP_WINDOW = timedelta(hours=48)
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
 WHITESPACE = re.compile(r"\s+")
 EMAIL = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
@@ -237,6 +245,135 @@ def load_events(log_path: Path) -> tuple[list[dict[str, Any]], int]:
             else:
                 invalid += 1
     return events, invalid
+
+
+class LogReadError(Exception):
+    """A Cowrie log could not be read; the export stops rather than undercount."""
+
+
+LOG_READ_ERRORS = (OSError, EOFError, zlib.error, UnicodeError)
+
+
+def _open_log(path: Path):
+    # Detect compression from the gzip magic bytes, not the file name.
+    with path.open("rb") as probe:
+        compressed = probe.read(2) == b"\x1f\x8b"
+    if compressed:
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
+    return path.open("r", encoding="utf-8", errors="replace")
+
+
+def _first_timestamp(path: Path) -> datetime | None:
+    with _open_log(path) as handle:
+        for index, line in enumerate(handle):
+            if index >= 200:
+                break
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, dict) and (stamp := parse_timestamp(item.get("timestamp"))):
+                return stamp
+    return None
+
+
+def discover_log_paths(log_path: Path, include_rotated: bool = True) -> list[Path]:
+    """Return the live Cowrie log plus its rotated siblings, oldest first.
+
+    Rotated files are ordered by their first event timestamp, so the result does
+    not depend on the rotation naming scheme. A file reachable twice (a symlink,
+    or both a plain and a gzip copy of one rotation) is read only once.
+    """
+    if not include_rotated:
+        return [log_path]
+    seen: set[Path] = set()
+    try:
+        seen.add(log_path.resolve(strict=True))
+    except OSError:
+        pass
+    prefix = log_path.name
+    candidates: dict[str, Path] = {}
+    for candidate in sorted(log_path.parent.iterdir()):
+        suffix = candidate.name[len(prefix):] if candidate.name.startswith(prefix) else ""
+        if not suffix or not ROTATED_SUFFIX.match(suffix) or not candidate.is_file():
+            continue
+        stem = candidate.name[:-3] if candidate.name.endswith(".gz") else candidate.name
+        # Prefer the uncompressed copy when a rotation exists both ways.
+        if stem in candidates and not candidates[stem].name.endswith(".gz"):
+            continue
+        candidates[stem] = candidate
+    rotated: list[tuple[datetime, str, Path]] = []
+    for candidate in candidates.values():
+        try:
+            resolved = candidate.resolve(strict=True)
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            first = _first_timestamp(candidate) or datetime.min.replace(tzinfo=timezone.utc)
+        except LOG_READ_ERRORS as exc:
+            raise LogReadError(f"{candidate}: {exc}") from exc
+        rotated.append((first, candidate.name, candidate))
+    return [path for _, _, path in sorted(rotated)] + [log_path]
+
+
+def open_log_snapshot(log_path: Path, include_rotated: bool = True, attempts: int = 3) -> list[tuple[Path, Any]]:
+    """Open every log at once so a rotation mid-export cannot drop a day.
+
+    Open handles keep reading a file even if Cowrie renames it. If the set of
+    rotated files changes while they are being opened, a rotation is in
+    progress and discovery is retried.
+    """
+    for _ in range(attempts):
+        paths = discover_log_paths(log_path, include_rotated)
+        handles: list[tuple[Path, Any]] = []
+        try:
+            for path in paths:
+                handles.append((path, _open_log(path)))
+        except LOG_READ_ERRORS as exc:
+            for _, handle in handles:
+                handle.close()
+            raise LogReadError(f"{path}: {exc}") from exc
+        if discover_log_paths(log_path, include_rotated) == paths:
+            return handles
+        for _, handle in handles:
+            handle.close()
+    raise LogReadError("Cowrie logs kept changing while they were opened (rotation in progress)")
+
+
+class LogStream:
+    """Stream events from several Cowrie JSON logs without holding them in memory.
+
+    Each yielded event carries a private ``_log_index`` naming its source file so
+    build_snapshot can recognise events copied into a second file. Keys that
+    start with an underscore are never published.
+    """
+
+    def __init__(self, paths: Iterable[Path], handles: list[Any] | None = None) -> None:
+        self.paths = list(paths)
+        self.handles = handles
+        self.invalid = 0
+
+    def __iter__(self):
+        self.invalid = 0
+        for index, path in enumerate(self.paths):
+            try:
+                handle = self.handles[index] if self.handles is not None else _open_log(path)
+                with handle:
+                    for line in handle:
+                        if not line.strip():
+                            continue
+                        try:
+                            item = json.loads(line)
+                        except json.JSONDecodeError:
+                            self.invalid += 1
+                            continue
+                        if isinstance(item, dict):
+                            item["_log_index"] = index
+                            yield item
+                        else:
+                            self.invalid += 1
+            except LOG_READ_ERRORS as exc:
+                raise LogReadError(f"{path}: {exc}") from exc
 
 
 def classify_command(command: str) -> tuple[list[str], list[str]]:
@@ -523,31 +660,44 @@ def enrich_hashes(
     return output, lookups, failures
 
 
+TIMELINE_KINDS = {
+    "cowrie.session.connect": "sessions", "cowrie.login.failed": "auth", "cowrie.login.success": "auth",
+    "cowrie.command.input": "commands", "cowrie.session.file_download": "downloads",
+}
+
+
+def timeline_bucket(timestamp: datetime, bucket_minutes: int) -> datetime:
+    return timestamp.replace(
+        minute=(timestamp.minute // bucket_minutes) * bucket_minutes, second=0, microsecond=0,
+    )
+
+
+def count_timeline_event(
+    buckets: dict[datetime, Counter[str]], timestamp: datetime | None, event_id: str, bucket_minutes: int,
+) -> None:
+    kind = TIMELINE_KINDS.get(event_id)
+    if timestamp is not None and kind:
+        buckets[timeline_bucket(timestamp, bucket_minutes)][kind] += 1
+
+
 def build_timeline(
     events: Iterable[dict[str, Any]], end: datetime, bucket_minutes: int, bucket_count: int,
 ) -> list[dict[str, Any]]:
-    end_bucket = end.replace(
-        minute=(end.minute // bucket_minutes) * bucket_minutes, second=0, microsecond=0,
-    )
-    step = timedelta(minutes=bucket_minutes)
-    start_bucket = end_bucket - step * (bucket_count - 1)
     buckets: dict[datetime, Counter[str]] = defaultdict(Counter)
     for event in events:
-        timestamp = parse_timestamp(event.get("timestamp"))
-        if timestamp is None or not start_bucket <= timestamp < end_bucket + step:
-            continue
-        bucket = timestamp.replace(
-            minute=(timestamp.minute // bucket_minutes) * bucket_minutes, second=0, microsecond=0,
+        count_timeline_event(
+            buckets, parse_timestamp(event.get("timestamp")), str(event.get("eventid", "")), bucket_minutes,
         )
-        event_id = str(event.get("eventid", ""))
-        if event_id == "cowrie.session.connect":
-            buckets[bucket]["sessions"] += 1
-        elif event_id in {"cowrie.login.failed", "cowrie.login.success"}:
-            buckets[bucket]["auth"] += 1
-        elif event_id == "cowrie.command.input":
-            buckets[bucket]["commands"] += 1
-        elif event_id == "cowrie.session.file_download":
-            buckets[bucket]["downloads"] += 1
+    return timeline_rows(buckets, end, bucket_minutes, bucket_count)
+
+
+def timeline_rows(
+    buckets: dict[datetime, Counter[str]], end: datetime, bucket_minutes: int, bucket_count: int,
+) -> list[dict[str, Any]]:
+    end_bucket = timeline_bucket(end, bucket_minutes)
+    step = timedelta(minutes=bucket_minutes)
+    start_bucket = end_bucket - step * (bucket_count - 1)
+    buckets = defaultdict(Counter, buckets)
     return [
         {
             "bucket": iso_z(start_bucket + step * offset),
@@ -578,25 +728,17 @@ def build_snapshot(
     public_endpoint: str | None = None,
 ) -> dict[str, Any]:
     enrichment_providers = enrichment_providers or []
-    filtered: list[dict[str, Any]] = []
-    excluded_count = non_public_count = 0
-    for original in events:
-        raw_address = str(original.get("src_ip") or "")
-        if raw_address in excluded_ips:
-            excluded_count += 1
-            continue
-        address = valid_public_ip(raw_address)
-        if not address:
-            non_public_count += 1
-            continue
-        event = dict(original)
-        event["_public_ip"] = address
-        filtered.append(event)
-
-    timestamps = [stamp for event in filtered if (stamp := parse_timestamp(event.get("timestamp")))]
+    excluded_count = non_public_count = published_events = 0
     now = datetime.now(timezone.utc)
-    window_start = min(timestamps) if timestamps else now
-    window_end = max(timestamps) if timestamps else now
+    window_start: datetime | None = None
+    window_end: datetime | None = None
+    hourly_buckets: dict[datetime, Counter[str]] = defaultdict(Counter)
+    five_minute_buckets: dict[datetime, Counter[str]] = defaultdict(Counter)
+    recent_events: deque[dict[str, Any]] = deque(maxlen=40)
+    # (session, eventid, timestamp) -> index of the log file it was first read from.
+    seen_events: dict[tuple[str, str, str], int] = {}
+    seen_order: deque[tuple[datetime, tuple[str, str, str]]] = deque()
+    newest_seen: datetime | None = None
     source_stats: dict[str, dict[str, Any]] = {}
     usernames: Counter[str] = Counter()
     passwords: Counter[str] = Counter()
@@ -610,9 +752,54 @@ def build_snapshot(
     technique_evidence: dict[str, Counter[str]] = defaultdict(Counter)
     content_redactions = 0
 
-    for event in filtered:
-        address = event["_public_ip"]
-        timestamp = parse_timestamp(event.get("timestamp")) or now
+    def finish_auth_actor(attempts: list[tuple[str, str]]) -> None:
+        distinct = list(dict.fromkeys(attempts))
+        if len(distinct) < 2:
+            return
+        technique_counts["brute_force"] += len(attempts)
+        for username, password in distinct:
+            technique_evidence["brute_force"][f"{username} / {password}"] += 1
+
+    for original in events:
+        event_id = str(original.get("eventid") or "")
+        session_id = str(original.get("session") or "")
+        log_index = original.get("_log_index", 0)
+        parsed_timestamp = parse_timestamp(original.get("timestamp"))
+        if session_id and parsed_timestamp is not None:
+            # Drop events already read from a different log file, whether the
+            # copy starts at a session's connect or part-way through it. Only
+            # a recent window is kept, so memory stays bounded.
+            key = (session_id, event_id, str(original.get("timestamp")))
+            first_index = seen_events.get(key)
+            if first_index is not None and first_index != log_index:
+                continue
+            if first_index is None:
+                seen_events[key] = log_index
+                seen_order.append((parsed_timestamp, key))
+                newest_seen = parsed_timestamp if newest_seen is None else max(newest_seen, parsed_timestamp)
+                cutoff = newest_seen - EVENT_DEDUP_WINDOW
+                while seen_order and seen_order[0][0] < cutoff:
+                    seen_events.pop(seen_order.popleft()[1], None)
+        raw_address = str(original.get("src_ip") or "")
+        if raw_address in excluded_ips:
+            excluded_count += 1
+            continue
+        address = valid_public_ip(raw_address)
+        if not address:
+            non_public_count += 1
+            continue
+
+        published_events += 1
+        event = dict(original)
+        event["_public_ip"] = address
+        if parsed_timestamp is not None:
+            window_start = parsed_timestamp if window_start is None else min(window_start, parsed_timestamp)
+            window_end = parsed_timestamp if window_end is None else max(window_end, parsed_timestamp)
+        count_timeline_event(hourly_buckets, parsed_timestamp, event_id, 60)
+        count_timeline_event(five_minute_buckets, parsed_timestamp, event_id, 5)
+        if event_id in EVENT_LABELS:
+            recent_events.append(event)
+        timestamp = parsed_timestamp or now
         stats = source_stats.setdefault(address, {
             "ip": address, "sessions": 0, "auth_attempts": 0, "accepted": 0,
             "commands": 0, "downloads": 0, "protocols": Counter(),
@@ -623,7 +810,6 @@ def build_snapshot(
         protocol = str(event.get("protocol") or "unknown").upper()
         protocol = protocol if protocol in {"SSH", "TELNET"} else "OTHER"
         stats["protocols"][protocol] += 1
-        event_id = str(event.get("eventid") or "")
 
         if event_id == "cowrie.session.connect":
             stats["sessions"] += 1
@@ -636,7 +822,7 @@ def build_snapshot(
             content_redactions += redacted
             usernames[username] += 1
             passwords[password] += 1
-            actor = (address, str(event.get("session") or address))
+            actor = (address, session_id or address)
             auth_evidence[actor].append((username, password))
             if event_id == "cowrie.login.success":
                 stats["accepted"] += 1
@@ -660,14 +846,16 @@ def build_snapshot(
             artifact_times[key].append(timestamp)
             technique_counts["tool_transfer"] += 1
             technique_evidence["tool_transfer"][url or "Malformed transfer reference withheld"] += 1
+        elif event_id == "cowrie.session.closed" and session_id:
+            # Score a closed session now so long histories never hold every attempt.
+            attempts = auth_evidence.pop((address, session_id), None)
+            if attempts:
+                finish_auth_actor(attempts)
 
     for attempts in auth_evidence.values():
-        distinct = list(dict.fromkeys(attempts))
-        if len(distinct) < 2:
-            continue
-        technique_counts["brute_force"] += len(attempts)
-        for username, password in distinct:
-            technique_evidence["brute_force"][f"{username} / {password}"] += 1
+        finish_auth_actor(attempts)
+    window_start = window_start or now
+    window_end = window_end or now
 
     ranked_addresses = sorted(source_stats, key=lambda item: (
         source_stats[item]["sessions"] + source_stats[item]["auth_attempts"] + source_stats[item]["commands"],
@@ -734,10 +922,8 @@ def build_snapshot(
             })
 
     recent = []
-    for event in reversed(filtered):
+    for event in reversed(recent_events):
         event_id = str(event.get("eventid") or "")
-        if event_id not in EVENT_LABELS:
-            continue
         label, severity = EVENT_LABELS[event_id]
         detail = ""
         if event_id in {"cowrie.login.failed", "cowrie.login.success"}:
@@ -755,8 +941,6 @@ def build_snapshot(
             "protocol": str(event.get("protocol") or "unknown").upper()[:12], "ip": address,
             "country_code": geo_cache.get(address, {}).get("country_code", "ZZ"), "event": label, "detail": detail,
         })
-        if len(recent) == 40:
-            break
 
     endpoint = clean_public_endpoint(public_endpoint)
     sensor = {
@@ -781,8 +965,8 @@ def build_snapshot(
             "commands": sum(command_counts.values()), "downloads": sum(artifact_counts.values()),
             "attack_techniques": len(mitre),
         },
-        "hourly": build_hourly(filtered, window_end),
-        "five_minute": build_five_minute(filtered, window_end),
+        "hourly": timeline_rows(hourly_buckets, window_end, 60, 168),
+        "five_minute": timeline_rows(five_minute_buckets, window_end, 5, 288),
         "protocols": top_rows(protocols, 3), "sources": sources,
         "credentials": {
             "usernames": top_rows(usernames, PUBLIC_LIMITS["usernames"]),
@@ -797,7 +981,7 @@ def build_snapshot(
             "artifacts": coverage_row(len(artifact_counts), len(artifacts)),
         },
         "data_quality": {
-            "events_published": len(filtered), "invalid_lines": invalid_lines,
+            "events_published": published_events, "invalid_lines": invalid_lines,
             "operator_events_excluded": excluded_count, "non_public_events_excluded": non_public_count,
             "content_redactions": content_redactions, "geo_lookups": geo_lookups, "geo_failures": geo_failures,
             "enrichment_lookups": enrichment_lookups, "enrichment_failures": enrichment_failures,
@@ -1036,6 +1220,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--virustotal-api-key-file", type=Path)
     parser.add_argument("--provider-limit", type=int, default=3)
     parser.add_argument("--baseline-snapshot", type=Path)
+    parser.add_argument(
+        "--current-log-only", action="store_true",
+        help="read only --log and ignore its rotated siblings (totals then reset at each rotation)",
+    )
     return parser.parse_args()
 
 
@@ -1066,11 +1254,18 @@ def main() -> int:
     if providers and args.enrichment_cache is None:
         print("ERROR: configured enrichment providers require --enrichment-cache", file=sys.stderr)
         return 1
-    events, invalid = load_events(args.log)
-    snapshot = build_snapshot(events, invalid, excluded_ips, args.sensor_name, args.region, args.sensor_status,
-                              args.geo_cache, max(0, args.geo_limit), args.enrichment_cache,
-                              providers, args.malwarebazaar_auth_key_file, args.virustotal_api_key_file,
-                              max(0, args.provider_limit), args.public_endpoint)
+    try:
+        opened = open_log_snapshot(args.log, include_rotated=not args.current_log_only)
+        log_paths = [path for path, _ in opened]
+        stream = LogStream(log_paths, [handle for _, handle in opened])
+        snapshot = build_snapshot(stream, 0, excluded_ips, args.sensor_name, args.region, args.sensor_status,
+                                  args.geo_cache, max(0, args.geo_limit), args.enrichment_cache,
+                                  providers, args.malwarebazaar_auth_key_file, args.virustotal_api_key_file,
+                                  max(0, args.provider_limit), args.public_endpoint)
+    except (LogReadError, OSError) as exc:
+        print(f"ERROR: cannot read Cowrie logs: {exc}", file=sys.stderr)
+        return 1
+    snapshot["data_quality"]["invalid_lines"] = stream.invalid
     if args.baseline_snapshot:
         try:
             snapshot = merge_baseline(snapshot, load_baseline(args.baseline_snapshot), excluded_ips)
@@ -1082,7 +1277,10 @@ def main() -> int:
     if args.layer_output:
         args.layer_output.parent.mkdir(parents=True, exist_ok=True)
         args.layer_output.write_text(json.dumps(navigator_layer(snapshot), indent=2) + "\n", encoding="utf-8")
-    print(f"Exported {snapshot['data_quality']['events_published']} public events to {args.output}")
+    print(
+        f"Exported {snapshot['data_quality']['events_published']} public events from "
+        f"{len(log_paths)} Cowrie log file(s) to {args.output}"
+    )
     return 0
 
 

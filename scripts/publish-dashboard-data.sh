@@ -48,6 +48,10 @@ MALWAREBAZAAR_AUTH_KEY_FILE="${MALWAREBAZAAR_AUTH_KEY_FILE:-}"
 VIRUSTOTAL_API_KEY_FILE="${VIRUSTOTAL_API_KEY_FILE:-}"
 PROVIDER_LIMIT="${PROVIDER_LIMIT:-3}"
 BASELINE_SNAPSHOT="${BASELINE_SNAPSHOT:-}"
+# Set to 1 only for a deliberate, reviewed reduction (for example after adding a
+# newly discovered operator IP to EXCLUDE_IPS). Otherwise a drop in any
+# cumulative total blocks publication.
+ALLOW_TOTALS_DECREASE="${ALLOW_TOTALS_DECREASE:-0}"
 
 require_root_private_file "$DEPLOY_KEY"
 require_root_private_file "$KNOWN_HOSTS"
@@ -75,6 +79,14 @@ fi
 # The telemetry branch is an intentionally minimal publication boundary. Remove
 # any master working tree content before recreating its two allowed artifacts.
 git -C "$repo_dir" rm -r -q --ignore-unmatch .
+
+# Keep the last published snapshot so the validator can refuse a regression.
+previous_args=()
+if [[ -n "$telemetry_lease" && "$ALLOW_TOTALS_DECREASE" != "1" ]]; then
+  git -C "$repo_dir" show "FETCH_HEAD:metrics.json" >"$work_dir/previous-metrics.json" 2>/dev/null ||
+    die "Cannot read the published metrics.json to check cumulative totals; refusing to publish."
+  previous_args+=(--previous "$work_dir/previous-metrics.json")
+fi
 
 exclude_args=()
 deny_args=()
@@ -132,7 +144,8 @@ python3 "$EXPORTER" \
 
 python3 "$VALIDATOR" "$repo_dir/metrics.json" \
   --layer "$repo_dir/attack-layer.json" \
-  "${deny_args[@]}"
+  "${deny_args[@]}" \
+  "${previous_args[@]}"
 
 git -C "$repo_dir" add -- metrics.json attack-layer.json
 

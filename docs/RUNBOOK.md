@@ -140,6 +140,9 @@ published `telemetry` branch (rebuilt as a single commit atop `master` with
 strictly the two allowed public files), and only then enable the hourly timer.
 If carrying forward evidence from a retired sensor instance, configure
 `BASELINE_SNAPSHOT` in `/etc/greyfield-dashboard/config`.
+Keep rotated `cowrie.json*` files: cumulative totals are rebuilt from all of
+them each hour, and the publisher refuses to publish a snapshot whose totals
+fall below the last published one.
 
 No OCI port `80` or `443` rule is needed because the dashboard is hosted by
 GitHub Pages and the VM initiates an outbound Git connection.
